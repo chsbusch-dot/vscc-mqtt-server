@@ -42,6 +42,18 @@ Research and education use only — not a medical device.
 - **High-frequency waveforms** — **Pleth** and **Respiration** rendered as continuous traces, plus **ECG** channels (any new monitor module's waveform export is auto-discovered and published — no code change)
 - **Numeric vitals** — SpO₂, pulse rate, NIBP, respiration rate, heart rate, and every other numeric the monitor exports
 
+### New: EEG in VSCC Premium
+
+VSCC Premium is a separate, closed-source edition built on this open core. The open core stays MIT licensed and complete on its own. Premium adds a live EEG density spectral array: a rolling 30 minute multitaper spectrogram with SEF95 and band power shares. It also includes EEG night charts with a hypnogram from an automated sleep-stage estimate, plus overnight reports for heart, SpO₂ desaturations per hour and restless nights. These tools are for research and education use only. They are not a sleep study or a diagnosis, and VSCC Premium is not a medical device.
+
+[![EEG density spectral array](https://raw.githubusercontent.com/chsbusch-dot/vscc-dashboard-client/main/docs/screenshots/premium-eeg-dsa.png)](https://github.com/chsbusch-dot/vscc-dashboard-client#vscc-premium-eeg-panels)
+
+[![EEG night charts](https://raw.githubusercontent.com/chsbusch-dot/vscc-dashboard-client/main/docs/screenshots/premium-eeg-night.png)](https://github.com/chsbusch-dot/vscc-dashboard-client#vscc-premium-eeg-panels)
+
+> Screenshots show synthetic data, not a recording.
+
+[Open an issue](https://github.com/chsbusch-dot/vscc-mqtt-server/issues/new?title=VSCC%20Premium%20interest) if you are interested. I will get back to you.
+
 ## Quick Start
 
 All you need is Docker — on Linux, macOS (Docker Desktop), Windows (Docker
@@ -158,7 +170,7 @@ Philips MP50 ──UDP──► VSCaptureCLI ──► export files (JSON numeri
 1.  **VSCapture CLI (`systemd` service `vscc-capture-cli`):** A .NET application that connects to the patient monitor and writes raw telemetry to export files in `VSCapture/`. It runs under a keep-alive wrapper (repo file `vscc-capture-loop.sh`, installed by `install.sh` as `VSCapture/vscc-loop.sh`) that pings the monitor before launching and restarts the capture automatically when the monitor goes offline or the UDP connection times out — the service never enters a failed state while waiting for the monitor. The wrapper also handles the MP50's single-association limit: a silent-hang watchdog recycles a capture that runs without producing data (stale association), and abrupt stops are time-stamped so the next start waits out the monitor's ~90 s association timeout. Net effect: `systemctl restart vscc-capture-cli` is always safe; expect up to ~90 s before data resumes.
 2.  **Python Worker (`docker` container):** Tails the vitals JSON plus every waveform CSV it discovers (`NOM_*WaveExport.csv` — a newly connected monitor module streams automatically, no code change), publishes each sample to a per-signal MQTT topic, batch-inserts everything into TimescaleDB, and serves historic data over FastAPI on port **8001**.
 3.  **EMQX (`docker` container):** The MQTT broker. Raw TCP on **1883**, MQTT-over-WebSocket on **8083** (path `/mqtt`) for browser clients, admin dashboard on **18083** (default login `admin` / `public` — EMQX forces a password change on first login; do it).
-4.  **TimescaleDB (`docker` container):** PostgreSQL + TimescaleDB on **5432** (db `telemetry`, hypertables `patient_numerics` / `patient_waveforms`, 12 h retention).
+4.  **TimescaleDB (`docker` container):** PostgreSQL + TimescaleDB on **5432** (db `telemetry`, hypertables `patient_numerics` / `patient_waveforms` in 1-day chunks, 72 h keep-aware retention: chunks under a kept session stay).
 5.  **WebSocket Streamer (`systemd` service `vscc-websocket-streamer`):** Serves the raw numerics JSON over HTTP and a normalized live stream over WebSocket, both on port **8000**.
 
 ### MQTT topics and payload
@@ -170,6 +182,17 @@ The worker publishes numerics to `mp50/VitalSigns` and waveforms to per-signal t
 ```
 
 `time` is Unix epoch **seconds UTC**. A `value: null` message on a waveform topic signals a lead-off/disconnect. Subscribe to everything with topic filter `mp50/#` (the React dashboard's default).
+
+**EEG channels (WOR-1008).** The MP50 exports its two EEG channels as one wave (`NOM_EEG_ELEC_POTL_CRTX`) and one set of `NOM_EEG_*` numerics. Each 64-row wave message is 32 rows of channel 1, then 32 of channel 2 (~125 Hz each), and each EEG numerics poll is two `DataExportVSC.json` lines with the same `Relativetimestamp`, channel 1 first. The worker keeps the combined series exactly as before and adds per-channel series alongside, named `<PhysioID>_EEG1` / `<PhysioID>_EEG2`:
+
+| Series | MQTT topic | `physio_id` (MQTT and DB) |
+| --- | --- | --- |
+| combined wave (unchanged) | `mp50/HF-EEG_ELEC_POTL_CRTX` | `NOM_EEG_ELEC_POTL_CRTX` |
+| channel 1 / 2 wave | `mp50/HF-EEG_ELEC_POTL_CRTX_EEG1` / `_EEG2` | `NOM_EEG_ELEC_POTL_CRTX_EEG1` / `_EEG2` |
+| combined numerics (unchanged) | `mp50/VitalSigns` | `NOM_EEG_PWR_SPEC_TOT`, `NOM_EEG_FREQ_PWR_SPEC_CRTX_SPECTRAL_EDGE`, ... |
+| channel 1 / 2 numerics | `mp50/VitalSigns` | `NOM_EEG_PWR_SPEC_TOT_EEG1` / `_EEG2`, ... (every `NOM_EEG_*` numeric) |
+
+The first wave block and the first numerics poll after the worker opens a file get no per-channel rows (the worker may have joined them mid-way). The EDF export carries `EEG1` and `EEG2` instead of the combined wave for sessions that have the split; older sessions keep the combined channel. Which electrode pair is channel 1 is not confirmed yet.
 
 ### Timestamps and `MONITOR_TZ`
 
@@ -187,8 +210,8 @@ browser; the same API is available to scripts:
 | `GET /api/sessions` | List sessions (newest first) |
 | `POST /api/sessions` | Start a fresh named session (`label`, `subject_code`, `notes`) at the current boundary |
 | `POST /api/sessions/{id}/stop` | Explicitly stop recording an open session |
-| `PATCH /api/sessions/{id}` | Rename / set subject code / notes |
-| `DELETE /api/sessions/{id}` | Delete a closed session (+ its data rows) |
+| `PATCH /api/sessions/{id}` | Rename / set subject code / notes; `keep: true` makes the session permanent (retention skips its chunks), `keep: false` hands it back |
+| `DELETE /api/sessions/{id}` | Delete a closed, unkept session (+ its data rows) |
 | `GET /api/sessions/{id}/data` | Replay payload for the dashboard charts |
 | `GET /api/sessions/{id}/signals` | Distinct numeric/waveform signals in range |
 | `POST` / `GET` / `DELETE /api/annotations` | Timestamped event markers (e.g. "intubation"), optionally tied to a session |
@@ -202,10 +225,14 @@ browser; the same API is available to scripts:
 
 An export package contains `session.json` (metadata + the same quality/loss
 statistics), `numerics.csv|.parquet` and `waveforms.csv|.parquet`, all times ISO 8601
-UTC. EDF files are generated on demand and place samples on a per-second grid at
-each signal's measured nominal rate, so gaps stay aligned (zero-filled) and channel
-timing never drifts; values are 16-bit quantized over a symmetric range (digital
-0 = physical 0).
+UTC. EDF files are generated on demand with one record per monitor frame: the record
+duration is the session's measured frame period (about 1.0244 s), so the header rates
+are the true sample rates (ECG about 499.8 Hz, pleth 124.9, resp 62.5). The ECG keeps
+real samples only: the 250 Hz copy that leads each 192-row block in the capture is
+dropped. A missing frame becomes an all-zero record and a short frame is zero-padded,
+so channel timing never drifts; values are 16-bit quantized over a symmetric range
+(digital 0 = physical 0). Next to the EDF, `waveforms.edf.json` holds the period,
+rates and the counts of dropped copy rows, padded samples and all-zero records.
 
 ### Configuring the capture service from the dashboard
 
@@ -267,7 +294,7 @@ vscc-mqtt-server/
 ├── vscc-websocket-streamer.py    # Streamer: raw JSON over HTTP + normalized WS stream (:8000)
 ├── vscc-install-capture-cli.sh   # Installs the VSCaptureCLI systemd service
 ├── vscc-install-websocket-streamer.sh # Installs the streamer systemd service
-├── vscc-init-timescaledb.sql     # Creates hypertables + retention policies on first DB start
+├── vscc-init-timescaledb.sql     # Creates hypertables + sessions on first DB start (the worker installs retention)
 ├── vscc-file-cleanup.py    # Hourly cron: truncates oversized export files
 ├── vscc-rawdata-spotcheck.py # Diagnostic: detect real vitals vs flatline/noise in exports
 ├── vscc-rawdata-format-probe.py # Diagnostic: identify the format of JSON / raw export files
@@ -345,7 +372,7 @@ Logs: `journalctl -u vscc-capture-cli -f`, `journalctl -u vscc-websocket-streame
 
 The installer automatically sets up cron jobs to keep the system running smoothly.
 
--   **Hourly File Cleanup:** The `VSCaptureCLI` tool generates several large data files. To prevent these from consuming excessive disk space, the `vscc-file-cleanup.py` script runs every hour, truncates any data file that grows beyond 20MB, and then restarts the VSCapture process (via the keep-alive wrapper) so it re-binds to the fresh file inodes.
+-   **Hourly File Cleanup:** The `VSCaptureCLI` tool generates several large data files. To prevent these from consuming excessive disk space, the `vscc-file-cleanup.py` script runs every hour, truncates any data file that grows beyond 20MB (the raw EEG wave `NOM_EEG_ELEC_POTL_CRTXWaveExport.csv` gets 640 MiB, about one night, since it grows ~55 MiB per recorded hour), and then restarts the VSCapture process (via the keep-alive wrapper) so it re-binds to the fresh file inodes.
 -   **Quarterly Updates:** The `update.sh` script runs every three months and pulls the images referenced in `vscc-docker-compose.yml`. Image tags are **pinned** (`emqx/emqx:6.3.2`, `timescale/timescaledb:2.19.3-pg14`), so upgrades only happen when a tag is deliberately bumped in the compose file — floating `latest` tags previously risked unattended breaking upgrades.
 
 ## Testing VSCapture's Direct MQTT Export

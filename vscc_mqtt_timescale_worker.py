@@ -5,10 +5,11 @@ import re
 import shutil
 import tempfile
 from array import array
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from zoneinfo import ZoneInfo
 
 import aiofiles
@@ -71,6 +72,32 @@ WAVE_TOPIC_ALIASES = {
     "NOM_PLETH": "HF-PLETH",
     "NOM_RESP": "HF-RESP",
 }
+
+# ECG waves (every lead, NOM_ECG_ELEC_POTL_*) come in 192-row blocks, one per
+# 256 ms: 64 rows of the same lead at 250 Hz about 32 ms early (a redundant
+# copy), then the 128 real 500 Hz samples. CSV column 1 is a block counter
+# (+2048 per block, constant within it), so the tailer drops the copies at
+# ingest and the DB, MQTT and every export hold real samples only (WOR-976).
+ECG_PREFIX = "NOM_ECG_ELEC_POTL"
+ECG_BLOCK_ROWS = 192
+ECG_COPY_ROWS = 64
+
+# EEG (WOR-1008): the MP50 exports its two EEG channels as one wave and one
+# numerics set. Each 64-row col1 block of NOM_EEG_ELEC_POTL_CRTX is 32 rows of
+# channel 1, then 32 of channel 2 (~125 Hz each), and every EEG numerics poll is
+# two DataExportVSC.json lines with the same Relativetimestamp, channel 1 first.
+# The tailer keeps the combined series as they were and adds per-channel ones
+# alongside, named <PhysioID>_EEG1 / <PhysioID>_EEG2 (wave topics
+# mp50/HF-EEG_ELEC_POTL_CRTX_EEG1 / _EEG2, numerics on mp50/VitalSigns).
+EEG_PREFIX = "NOM_EEG"
+EEG_WAVE_ID = "NOM_EEG_ELEC_POTL_CRTX"
+EEG_CHANNELS = 2
+EEG_CHANNEL_ROWS = 32
+
+
+def eeg_channel_id(physio_id: str, channel: int) -> str:
+    """NOM_EEG_PWR_SPEC_TOT, 2 -> NOM_EEG_PWR_SPEC_TOT_EEG2"""
+    return f"{physio_id}_EEG{channel}"
 
 
 def physio_id_from_wave_file(path: Path) -> str:
@@ -213,6 +240,10 @@ async def tail_file(config: dict[str, Any], client: aiomqtt.Client):
     # this tailer survives a broker restart without being restarted. Tests pass a
     # fake with the same async publish(topic, payload, qos) shape.
     file_path, file_type, topic = config["path"], config["type"], config["topic"]
+    ecg = file_type == "csv" and (config["physio_id"] or "").startswith(ECG_PREFIX)
+    eeg = file_type == "csv" and config["physio_id"] == EEG_WAVE_ID
+    eeg_topics = {ch: (eeg_channel_id(EEG_WAVE_ID, ch), wave_topic(eeg_channel_id(EEG_WAVE_ID, ch)))
+                  for ch in range(1, EEG_CHANNELS + 1)}
     print(f"Waiting for file: {file_path}...")
     while not file_path.exists() or not file_path.is_file(): await asyncio.sleep(1)
     print(f"File found: {file_path}. Tailing live data for topic {topic}...")
@@ -234,6 +265,12 @@ async def tail_file(config: dict[str, Any], client: aiomqtt.Client):
                 # module-global `last_data_time` (UTC datetime, which drives
                 # sessions/capture-state). Distinct name so the two never cross.
                 last_read_monotonic = loop.time()
+                # ECG block state, fresh on every (re)open: the block this open
+                # joins mid-way is dropped whole, its copy rows can't be told apart.
+                blk_id, blk_ok, blk_i = None, False, 0
+                # EEG numerics poll state, same rule: the poll this open joins
+                # mid-way gets no per-channel rows (its first line may be channel 2).
+                eeg_rel, eeg_ok, eeg_n = None, False, 0
 
                 while True:
                     line = await f.readline()
@@ -248,6 +285,8 @@ async def tail_file(config: dict[str, Any], client: aiomqtt.Client):
                                 print(f"Timeout on {file_path.name}. Sending disconnect signal to {topic}.")
                                 null_payload = json.dumps({"value": None, "physio_id": config["physio_id"], "time": datetime.now(UTC).timestamp()})
                                 await client.publish(topic, payload=null_payload, qos=0)
+                                for ch_id, ch_topic in eeg_topics.values() if eeg else ():
+                                    await client.publish(ch_topic, payload=json.dumps({"value": None, "physio_id": ch_id, "time": datetime.now(UTC).timestamp()}), qos=0)
                                 disconnected_sent = True
                         
                         # 2. Check for File Rotation (vscc-file-cleanup.py)
@@ -276,6 +315,13 @@ async def tail_file(config: dict[str, Any], client: aiomqtt.Client):
                         try:
                             data_array = json.loads(line)
                             if isinstance(data_array, dict): data_array = [data_array]
+                            ch = None
+                            if data_array and all(str(r.get("PhysioID", "")).startswith(EEG_PREFIX) for r in data_array):
+                                rel = data_array[0].get("Relativetimestamp")
+                                if rel is not None:
+                                    if rel != eeg_rel: eeg_ok, eeg_rel, eeg_n = eeg_rel is not None, rel, 0
+                                    eeg_n += 1
+                                    if eeg_ok and eeg_n <= EEG_CHANNELS: ch = eeg_n
                             for record in data_array:
                                 _track_source_integrity(record)
                                 val_str = record.get("Value", "-")
@@ -288,12 +334,21 @@ async def tail_file(config: dict[str, Any], client: aiomqtt.Client):
                                 numerics_buffer.append((parsed_time, physio_id, value_float))
                                 payload = json.dumps({"time": parsed_time.timestamp(), "physio_id": physio_id, "value": value_float})
                                 await client.publish(topic, payload=payload, qos=0)
+                                if ch is not None:
+                                    ch_id = eeg_channel_id(physio_id, ch)
+                                    numerics_buffer.append((parsed_time, ch_id, value_float))
+                                    payload = json.dumps({"time": parsed_time.timestamp(), "physio_id": ch_id, "value": value_float})
+                                    await client.publish(topic, payload=payload, qos=0)
                         except Exception as e:
                             print(f"Skipped bad JSON line on {topic}: {e} | {line[:120]!r}")
                     elif file_type == "csv":
                         try:
                             parts = line.split(',')
                             if len(parts) < 4: continue
+                            if ecg or eeg:  # rows counted per col1 block, from the first full block on
+                                if parts[1] != blk_id: blk_ok, blk_id, blk_i = blk_id is not None, parts[1], 0
+                                blk_i += 1
+                            if ecg and (not blk_ok or blk_i <= ECG_COPY_ROWS): continue  # keep rows 65..192
                             parsed_time = parse_vsc_timestamp(parts[2])
                             if not parsed_time: continue
                             try: value_float = float(parts[3])
@@ -302,6 +357,11 @@ async def tail_file(config: dict[str, Any], client: aiomqtt.Client):
                             waveforms_buffer.append((parsed_time, physio_id, value_float))
                             payload = json.dumps({"time": parsed_time.timestamp(), "physio_id": physio_id, "value": value_float})
                             await client.publish(topic, payload=payload, qos=0)
+                            if eeg and blk_ok and blk_i <= EEG_CHANNELS * EEG_CHANNEL_ROWS:  # rows 1..32 -> EEG1, 33..64 -> EEG2
+                                ch_id, ch_topic = eeg_topics[(blk_i - 1) // EEG_CHANNEL_ROWS + 1]
+                                waveforms_buffer.append((parsed_time, ch_id, value_float))
+                                payload = json.dumps({"time": parsed_time.timestamp(), "physio_id": ch_id, "value": value_float})
+                                await client.publish(ch_topic, payload=payload, qos=0)
                         except Exception as e:
                             print(f"Skipped bad CSV line on {topic}: {e} | {line[:120]!r}")
 
@@ -430,6 +490,10 @@ SCHEMA_STATEMENTS = [
     )""",
     "SELECT create_hypertable('patient_numerics', 'time', if_not_exists => TRUE)",
     "SELECT create_hypertable('patient_waveforms', 'time', if_not_exists => TRUE)",
+    # 1-day chunks (new chunks only): a kept session pins about a day of chunk
+    # instead of a week, since retention drops and keeps whole chunks.
+    "SELECT set_chunk_time_interval('patient_numerics', INTERVAL '1 day')",
+    "SELECT set_chunk_time_interval('patient_waveforms', INTERVAL '1 day')",
     """CREATE MATERIALIZED VIEW IF NOT EXISTS patient_waveforms_1min
        WITH (timescaledb.continuous) AS
        SELECT physio_id,
@@ -444,8 +508,8 @@ SCHEMA_STATEMENTS = [
         end_offset   => INTERVAL '1 minute',
         schedule_interval => INTERVAL '5 minutes',
         if_not_exists => TRUE)""",
-    "SELECT add_retention_policy('patient_numerics', INTERVAL '12 hours', if_not_exists => TRUE)",
-    "SELECT add_retention_policy('patient_waveforms', INTERVAL '12 hours', if_not_exists => TRUE)",
+    # No stock retention policy here: apply_retention() installs the keep-aware
+    # retention job once the sessions table below exists.
     # Sessions: time-range metadata over the data axis (no per-row tagging).
     """CREATE TABLE IF NOT EXISTS sessions (
         id SERIAL PRIMARY KEY,
@@ -455,6 +519,8 @@ SCHEMA_STATEMENTS = [
         started_at TIMESTAMPTZ NOT NULL,
         ended_at TIMESTAMPTZ
     )""",
+    # keep = true exempts the chunks under a session from retention.
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keep BOOLEAN NOT NULL DEFAULT FALSE",
     """CREATE TABLE IF NOT EXISTS vscc_settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -584,12 +650,87 @@ async def get_settings() -> dict[str, str]:
     settings.update({r["key"]: r["value"] for r in rows})
     return settings
 
+# Keep-aware retention. Timescale's stock retention policy drops every chunk past
+# the window, kept recordings included, so it is replaced by one daily job that
+# drops whole chunks past the window unless a kept session overlaps them.
+# vscc_retention_plan() is the decision rule: the job executes its 'drop' rows,
+# and calling it by hand is the dry run, e.g.
+#   SELECT * FROM vscc_retention_plan('72 hours', now() + interval '1 day');
+# Whole chunks only, never row deletes (row order inside a chunk is preserved).
+RETENTION_TABLES = ("patient_numerics", "patient_waveforms")
+RETENTION_PROC = "vscc_retention_job"
+
+RETENTION_PLAN_SQL = """
+CREATE OR REPLACE FUNCTION vscc_retention_plan(drop_after interval, as_of timestamptz DEFAULT now())
+RETURNS TABLE (hypertable text, chunk text, range_start timestamptz, range_end timestamptz,
+               action text, reason text)
+LANGUAGE sql STABLE AS $$
+    SELECT c.hypertable_name::text,
+           format('%I.%I', c.chunk_schema, c.chunk_name),
+           c.range_start, c.range_end,
+           CASE WHEN c.range_end <= as_of - drop_after
+                THEN CASE WHEN k.ids IS NULL THEN 'drop' ELSE 'keep' END
+                ELSE 'in-window' END,
+           CASE WHEN c.range_end <= as_of - drop_after
+                THEN CASE WHEN k.ids IS NULL THEN 'older than the retention window, no kept session'
+                          ELSE 'overlaps kept session ' || k.ids END
+                ELSE 'ends inside the retention window' END
+    FROM timescaledb_information.chunks c
+    -- Kept sessions overlapping [range_start, range_end). ended_at is inclusive
+    -- (the last row sits at ended_at). A session still recording (ended_at null)
+    -- runs on, which for any droppable chunk is the same as running to now().
+    LEFT JOIN LATERAL (
+        SELECT string_agg(s.id::text, ',' ORDER BY s.id) AS ids
+        FROM sessions s
+        WHERE s.keep
+          AND s.started_at < c.range_end
+          AND COALESCE(s.ended_at, 'infinity') >= c.range_start
+    ) k ON TRUE
+    WHERE c.hypertable_schema = 'public'
+      AND c.hypertable_name IN ('patient_numerics', 'patient_waveforms')
+    ORDER BY c.hypertable_name, c.range_start
+$$
+"""
+
+RETENTION_JOB_SQL = """
+CREATE OR REPLACE PROCEDURE vscc_retention_job(job_id int, config jsonb)
+LANGUAGE plpgsql AS $$
+DECLARE
+    drop_after interval := (config->>'drop_after')::interval;
+    p record;
+BEGIN
+    IF drop_after IS NULL OR drop_after <= interval '0' THEN
+        RAISE EXCEPTION 'vscc_retention_job: config drop_after must be a positive interval, got %', config;
+    END IF;
+    FOR p IN SELECT * FROM vscc_retention_plan(drop_after) WHERE action = 'drop' LOOP
+        -- Exactly this chunk: drop_chunks takes chunks lying wholly inside the bounds.
+        PERFORM drop_chunks(format('public.%I', p.hypertable)::regclass, older_than => p.range_end, newer_than => p.range_start);
+        RAISE LOG 'vscc_retention_job: dropped % [%, %)', p.chunk, p.range_start, p.range_end;
+    END LOOP;
+END
+$$
+"""
+
 async def apply_retention(hours: int):
-    """Live-update the retention policies (whole-chunk drops, applied by Timescale's scheduler)."""
+    """Install keep-aware retention for `hours`: the plan function, the job
+    procedure and exactly one daily job, with the stock retention policies
+    removed. Idempotent and all-or-nothing, so on any error the previous setup
+    stays in place. The job is replaced on every call, which runs it once now."""
+    hours = int(hours)
+    if hours <= 0:
+        raise ValueError("retention hours must be positive")
+    config = json.dumps({"drop_after": f"{hours} hours"})
     async with db_pool.acquire() as conn:
-        for table in ("patient_numerics", "patient_waveforms"):
-            await conn.execute(f"SELECT remove_retention_policy('{table}', if_exists => TRUE)")
-            await conn.execute(f"SELECT add_retention_policy('{table}', INTERVAL '{int(hours)} hours', if_not_exists => TRUE)")
+        async with conn.transaction():
+            await conn.execute(RETENTION_PLAN_SQL)
+            await conn.execute(RETENTION_JOB_SQL)
+            for table in RETENTION_TABLES:
+                await conn.execute(f"SELECT remove_retention_policy('{table}', if_exists => TRUE)")
+            await conn.execute(
+                "SELECT delete_job(job_id) FROM timescaledb_information.jobs "
+                "WHERE proc_schema = 'public' AND proc_name = $1", RETENTION_PROC)
+            await conn.execute(
+                f"SELECT add_job('{RETENTION_PROC}', INTERVAL '1 day', config => $1::jsonb)", config)
 
 @app.get("/api/settings")
 async def read_settings():
@@ -861,7 +1002,7 @@ def _session_dict(r) -> dict[str, Any]:
     return {"id": r["id"], "label": r["label"], "subject_code": r["subject_code"],
             "notes": r["notes"], "started_at": r["started_at"].timestamp(),
             "ended_at": r["ended_at"].timestamp() if r["ended_at"] else None,
-            "recording": r["ended_at"] is None}
+            "recording": r["ended_at"] is None, "keep": bool(r.get("keep", False))}
 
 @app.get("/api/sessions")
 async def list_sessions():
@@ -871,7 +1012,12 @@ async def list_sessions():
 
 @app.patch("/api/sessions/{session_id}")
 async def update_session(session_id: int, payload: dict[str, Any]):
-    fields = {k: str(payload[k]) for k in ("label", "subject_code", "notes") if k in payload}
+    fields: dict[str, Any] = {k: str(payload[k]) for k in ("label", "subject_code", "notes") if k in payload}
+    # keep = true exempts the session's chunks from retention; false hands them back.
+    if "keep" in payload:
+        if not isinstance(payload["keep"], bool):
+            return {"ok": False, "error": "keep must be true or false"}
+        fields["keep"] = payload["keep"]
     if not fields:
         return {"ok": False, "error": "nothing to update"}
     sets = ", ".join(f"{k} = ${i+2}" for i, k in enumerate(fields))
@@ -888,6 +1034,8 @@ async def delete_session(session_id: int, purge_data: bool = True):
             return {"ok": False, "error": "not found"}
         if r["ended_at"] is None:
             return {"ok": False, "error": "session is recording — cannot delete a live session"}
+        if r.get("keep"):
+            return {"ok": False, "error": "session is kept — clear keep before deleting it"}
         deleted_rows = 0
         if purge_data:
             for table in ("patient_numerics", "patient_waveforms"):
@@ -896,6 +1044,18 @@ async def delete_session(session_id: int, purge_data: bool = True):
                 deleted_rows += int(res.split()[-1])
         await conn.execute("DELETE FROM sessions WHERE id = $1", session_id)
     return {"ok": True, "deleted_data_rows": deleted_rows}
+
+def _series_rows(rows) -> list[dict]:
+    """DB rows -> replay points. Aggregated waveform rows also carry the bucket's
+    min/max, so the client can draw the envelope (an averaged ECG is a flat line)."""
+    out = []
+    for x in rows:
+        p = {"time": x["time"].timestamp(), "physio_id": x["physio_id"], "value": float(x["value"])}
+        if "min" in x.keys():
+            p["min"] = None if x["min"] is None else float(x["min"])
+            p["max"] = None if x["max"] is None else float(x["max"])
+        out.append(p)
+    return out
 
 @app.get("/api/sessions/{session_id}/data")
 async def session_data(session_id: int, agg: str = "auto", max_raw_minutes: int = 15,
@@ -956,22 +1116,22 @@ async def session_data(session_id: int, agg: str = "auto", max_raw_minutes: int 
         # Waveforms: 5min re-buckets the 1-min aggregate; 1min/auto read it directly; raw reads samples.
         if agg == "5min":
             waveforms = await conn.fetch(
-                "SELECT time_bucket('5 minutes', bucket) AS time, physio_id, avg(avg_value) AS value "
-                "FROM patient_waveforms_1min WHERE bucket BETWEEN $1 AND $2 GROUP BY 1, physio_id ORDER BY 1",
+                "SELECT time_bucket('5 minutes', bucket) AS time, physio_id, avg(avg_value) AS value, "
+                "min(min_value) AS min, max(max_value) AS max FROM patient_waveforms_1min WHERE bucket BETWEEN $1 AND $2 GROUP BY 1, physio_id ORDER BY 1",
                 win_start, win_end)
         elif aggregated:
             waveforms = await conn.fetch(
-                "SELECT bucket AS time, physio_id, avg_value AS value FROM patient_waveforms_1min "
+                "SELECT bucket AS time, physio_id, avg_value AS value, min_value AS min, max_value AS max "
+                "FROM patient_waveforms_1min "
                 "WHERE bucket BETWEEN $1 AND $2 ORDER BY bucket", win_start, win_end)
         else:
             waveforms = await conn.fetch(
                 "SELECT time, physio_id, value FROM patient_waveforms WHERE time BETWEEN $1 AND $2 ORDER BY time, ctid",
                 win_start, win_end)
-    def fmt(rows): return [{"time": x["time"].timestamp(), "physio_id": x["physio_id"], "value": float(x["value"])} for x in rows]
     # Build the (potentially large) row lists off the event loop so a raw replay
     # doesn't block telemetry ingest and other requests during serialization.
     num_out, wave_out = await asyncio.gather(
-        asyncio.to_thread(fmt, numerics), asyncio.to_thread(fmt, waveforms))
+        asyncio.to_thread(_series_rows, numerics), asyncio.to_thread(_series_rows, waveforms))
     return {"session": _session_dict(r), "aggregated_waveforms": aggregated,
             "numerics": num_out, "waveforms": wave_out}
 
@@ -1218,11 +1378,18 @@ async def session_signals(session_id: int):
 #
 # Waveform timestamps arrive frame-stamped: a whole UDP frame of samples shares
 # one millisecond stamp (e.g. ECG bursts of 192 rows per ms), so sub-second
-# spacing carries no timing information. Per-second sample counts ARE stable
-# (ECG 768/s, Pleth 128/s, Resp 64/s on the MP50), so the nominal rate is the
-# statistical mode of per-second counts and loss is measured against
-# rate x active span. Numerics get plain counts only — many are intermittent
-# by design (NIBP only on inflation), so "expected" would be meaningless.
+# spacing carries no timing information. The IntelliVue sends each wave in
+# frames of FRAME_PERIOD_S (1.024 s) of signal with a stable row count (ECG 768,
+# Pleth 128, Resp 64 on the MP50), so a 1-second bucket holds one frame and the
+# row rate is frame rows / 1.024 (ECG 750/s, Pleth 125/s, Resp 62.5/s). Loss is
+# measured against that rate x active span; counting the frame rows per second
+# instead read a complete recording as 97.6%. The 1.024 s cadence also leaves
+# one 1-second bucket empty about every 42 s, so a gap is two or more empty
+# seconds; shorter losses still show in completeness. Numerics get plain counts
+# only — many are intermittent by design (NIBP only on inflation), so
+# "expected" would be meaningless.
+
+FRAME_PERIOD_S = 1.024
 
 QUALITY_WAVE_SQL = """
 WITH b AS (
@@ -1237,34 +1404,42 @@ WITH b AS (
 SELECT physio_id,
        sum(n)::bigint                                     AS samples,
        count(*)::bigint                                   AS seconds_with_data,
-       -- 90th percentile of per-second counts: equals the nominal rate for any
-       -- normal capture (most seconds are full) but, unlike mode(), is not thrown
-       -- off by partial-second counts dominating a very short capture.
+       -- 90th percentile of per-second counts: the rows of one frame for any
+       -- normal capture (most seconds hold one full frame) but, unlike mode(),
+       -- is not thrown off by partial-second counts dominating a very short
+       -- capture. The quality report divides it by FRAME_PERIOD_S for the
+       -- row rate (ECG rows include the copy rows the EDF export drops).
        percentile_disc(0.9) WITHIN GROUP (ORDER BY n)     AS rate_hz,
        min(sec)                                           AS first_sec,
        max(sec)                                           AS last_sec,
-       count(*) FILTER (WHERE step > 1)                   AS gap_count,
-       COALESCE(max(step) FILTER (WHERE step > 1) - 1, 0) AS longest_gap_s
+       count(*) FILTER (WHERE step > 2)                   AS gap_count,
+       COALESCE(max(step) FILTER (WHERE step > 2) - 1, 0) AS longest_gap_s
 FROM g GROUP BY physio_id ORDER BY physio_id
 """
 
+def _wave_quality(r) -> dict[str, Any]:
+    """One QUALITY_WAVE_SQL row -> the waveform entry of the quality report."""
+    span_s = int((r["last_sec"] - r["first_sec"]).total_seconds()) + 1
+    frame_rows = int(r["rate_hz"])
+    rate = frame_rows / FRAME_PERIOD_S
+    expected = round(rate * span_s)
+    samples = int(r["samples"])
+    return {
+        "physio_id": r["physio_id"],
+        "rate_hz": round(rate, 2),
+        "frame_rows": frame_rows,
+        "samples": samples,
+        "expected_samples": expected,
+        "missing_samples": max(0, expected - samples),
+        "completeness_pct": round(min(100.0, 100.0 * samples / expected), 2) if expected else None,
+        "gap_count": int(r["gap_count"]),
+        "longest_gap_s": float(r["longest_gap_s"]),
+        "first_sample": r["first_sec"].timestamp(),
+        "last_sample": r["last_sec"].timestamp() + 1,
+    }
+
 async def _compute_quality(conn, started_at, end) -> dict[str, Any]:
-    waves = []
-    for r in await conn.fetch(QUALITY_WAVE_SQL, started_at, end):
-        span_s = int((r["last_sec"] - r["first_sec"]).total_seconds()) + 1
-        expected = int(r["rate_hz"]) * span_s
-        waves.append({
-            "physio_id": r["physio_id"],
-            "rate_hz": int(r["rate_hz"]),
-            "samples": int(r["samples"]),
-            "expected_samples": expected,
-            "missing_samples": max(0, expected - int(r["samples"])),
-            "completeness_pct": round(min(100.0, 100.0 * int(r["samples"]) / expected), 2) if expected else None,
-            "gap_count": int(r["gap_count"]),
-            "longest_gap_s": float(r["longest_gap_s"]),
-            "first_sample": r["first_sec"].timestamp(),
-            "last_sample": r["last_sec"].timestamp() + 1,
-        })
+    waves = [_wave_quality(r) for r in await conn.fetch(QUALITY_WAVE_SQL, started_at, end)]
     nums = await conn.fetch(
         "SELECT physio_id, count(*) AS samples, min(time) AS first, max(time) AS last "
         "FROM patient_numerics WHERE time BETWEEN $1 AND $2 GROUP BY physio_id ORDER BY physio_id",
@@ -1287,16 +1462,35 @@ async def session_quality(session_id: int):
 
 # --- 7. EDF export ---
 #
-# One EDF channel per waveform signal. Because timestamps are frame-stamped
-# (see section 6), samples are placed on a per-second grid at the signal's
-# nominal rate: each second's samples fill that second's slot in arrival
-# order, short seconds are zero-padded, empty seconds stay zero — so channel
-# alignment never drifts and gaps are preserved in place. Values are scaled
-# symmetrically (digital 0 == physical 0) so the zero gap-filler is honest.
-# Channels stream from DB cursors into sparse temp files, then interleave
-# into EDF records — memory stays flat for GB sessions.
+# One EDF channel per waveform signal and one EDF record per monitor frame.
+# The IntelliVue sends each wave as a burst of rows about every 1.024 s (see
+# section 6), stamped on arrival, so the record duration is the frame period
+# measured over the session (stamp span / frames), written to the precision
+# the 8-char header field allows, and the header rate (samples per record /
+# duration) is the true sample rate. Frames go down in arrival order, one per
+# record: stamps jitter by tens of ms and single frames arrive up to 0.7 s
+# late, so a frame only skips a record when the frames after it agree that
+# one is missing (the all-zero record then keeps the gap in place). A short
+# frame is zero-padded to the record. The tailer drops the ECG copy rows (see
+# ECG_BLOCK_ROWS) at ingest since WOR-976, but older data still holds them:
+# each ECG burst is classed by its size (768 rows with copies, 512 without)
+# and only in a burst with copies are rows 0..63 of each 192-row block,
+# counted from the burst start, dropped. Either way the ECG channel holds real
+# samples only (512 per frame, about 499.8 Hz). The EEG wave interleaves two
+# channels (see EEG_WAVE_ID): where a session has the per-channel split (since
+# WOR-1008) the EDF carries EEG1 and EEG2 instead of the combined wave, older
+# sessions keep the combined one. Values are scaled symmetrically
+# (digital 0 == physical 0) so the zero filler is honest. Channels stream from
+# DB cursors into temp files, then interleave into EDF records, so memory
+# stays flat for GB sessions. The export stats (period, rates, copy rows
+# dropped, padded samples, all-zero records) also land in waveforms.edf.json.
 
 EDF_DIG_MAX = 32767
+EDF_BURST_GAP_S = 0.3   # a stamp step above this starts a new frame burst
+EDF_LOOKAHEAD = 5       # frames a missing-frame check looks at
+EDF_ECG_COPY_FRAME = 4 * ECG_BLOCK_ROWS                     # 768 rows: an ECG frame stored with its copy rows
+EDF_ECG_REAL_FRAME = 4 * (ECG_BLOCK_ROWS - ECG_COPY_ROWS)   # 512: one stored copy-free (since WOR-976)
+EDF_ECG_HOLD = 1 << 16  # ECG rows held back while no full burst has told copies from copy-free
 
 def _edf_ascii(value, width: int) -> bytes:
     """Fixed-width space-padded ASCII header field."""
@@ -1311,36 +1505,241 @@ def _edf_num(value: float, width: int) -> bytes:
             return s.ljust(width).encode("ascii")
     return f"{value:.1e}"[:width].ljust(width).encode("ascii")
 
-def _edf_flush_second(f, sec_idx: int | None, n_records: int, spr: int, buf: list[int]):
-    if sec_idx is None or not (0 <= sec_idx < n_records):
-        return
-    vals = (buf + [0] * spr)[:spr]  # pad short seconds, trim overfull ones
-    f.seek(sec_idx * spr * 2)
-    f.write(array("h", vals).tobytes())
+def _edf_duration(period: float) -> str:
+    """Record duration for the 8-char header field, with as many decimals as fit."""
+    for d in range(6, 0, -1):
+        s = f"{period:.{d}f}"
+        if len(s) <= 8:
+            return s
+    return f"{period:.0f}"
+
+class _EdfChannel:
+    """One waveform on its way into the EDF. Rows arrive in time order and are
+    held a burst at a time; each closed burst's kept samples go to a temp file
+    as int16, and its first stamp, row count and kept count are kept to lay the
+    frames out once the channel is complete. An ECG burst of EDF_ECG_COPY_FRAME
+    rows still carries the copy rows (stored before WOR-976), one of
+    EDF_ECG_REAL_FRAME rows is copy-free; a burst of any other size follows the
+    last full burst, and those before the first full one wait for it (copy-free
+    if none comes within EDF_ECG_HOLD rows)."""
+
+    def __init__(self, physio_id: str, pabs: float, f: BinaryIO):
+        self.physio_id = physio_id
+        self.pabs = pabs
+        self.scale = EDF_DIG_MAX / pabs
+        self.ecg = physio_id.startswith(ECG_PREFIX)
+        self.f = f
+        self.buf = array("h")
+        self.burst = array("h")
+        self.pending: list[array] = []
+        self.copies: bool | None = None
+        self.starts: list[float] = []
+        self.rows: list[int] = []
+        self.kept: list[int] = []
+        self.last: float | None = None
+        self.copy_rows = 0
+
+    def add(self, t: float, value: float) -> None:
+        if self.last is None or t - self.last > EDF_BURST_GAP_S:
+            self._close()
+            self.starts.append(t)
+            self.rows.append(0)
+        self.last = t
+        self.rows[-1] += 1
+        v = int(round(value * self.scale))
+        self.burst.append(max(-EDF_DIG_MAX, min(EDF_DIG_MAX, v)))
+
+    def _close(self, final: bool = False) -> None:
+        """Pass the burst just ended on, with any held before it, once its class is known."""
+        b, self.burst = self.burst, array("h")
+        if b:
+            if self.ecg and len(b) in (EDF_ECG_COPY_FRAME, EDF_ECG_REAL_FRAME):
+                self.copies = len(b) == EDF_ECG_COPY_FRAME
+            self.pending.append(b)
+        if self.ecg and self.copies is None and not final and sum(map(len, self.pending)) < EDF_ECG_HOLD:
+            return
+        for p in self.pending:
+            keep = p
+            if self.ecg and self.copies:
+                keep = array("h")
+                for j in range(0, len(p), ECG_BLOCK_ROWS): keep.extend(p[j + ECG_COPY_ROWS:j + ECG_BLOCK_ROWS])
+                self.copy_rows += len(p) - len(keep)
+            self.kept.append(len(keep))
+            self.buf.extend(keep)
+        self.pending = []
+        if final or len(self.buf) >= 1 << 16:
+            self.f.write(self.buf.tobytes())
+            self.buf = array("h")
+
+    def flush(self) -> None:
+        """Close the last burst and write out everything held; call once all rows are in."""
+        self._close(final=True)
+
+    def frames(self) -> tuple[int, int, list[float | None], list[int]]:
+        """(rows per frame, samples per frame, stamp per frame, samples in each
+        frame). Both sizes are the commonest burst size (ties to the larger), as
+        stored and as kept; a burst holding more samples, two frames that arrived
+        less than EDF_BURST_GAP_S apart, is cut into frames of that size, the
+        later ones unstamped so they follow straight on. A burst that kept
+        nothing still takes its record."""
+        rows, kept = Counter(self.rows), Counter(self.kept)
+        frame_rows = max(rows, key=lambda n: (rows[n], n))
+        spr = max(1, max(kept, key=lambda n: (kept[n], n)))
+        stamps: list[float | None] = []
+        counts: list[int] = []
+        for s, k in zip(self.starts, self.kept, strict=True):
+            for a in range(0, max(k, 1), spr):
+                stamps.append(s if a == 0 else None)
+                counts.append(min(spr, k - a))
+        return frame_rows, spr, stamps, counts
+
+def _edf_place(stamps: list[float | None], r0: int, period: float) -> list[int]:
+    """Record index of each frame, the first at r0. Frames take one record each,
+    in order. A stamped frame skips records only when it and the frames after it
+    all sit more than half a period behind the least-delayed of the frames before
+    it (minimums over EDF_LOOKAHEAD frames each way), so a late arrival moves
+    nothing while a lost frame leaves its record empty. Anchoring on the recent
+    frames, not one grid from the first stamp, keeps a slightly-off period from
+    adding up to phantom gaps over hours."""
+    recs: list[int] = []
+    base: list[float] = []   # stamp - record * period of each stamped frame so far
+    r = r0 - 1
+    for k, s in enumerate(stamps):
+        r += 1
+        if s is not None:
+            if base:
+                ref = min(base[-EDF_LOOKAHEAD:])
+                late = min(x - ref - (r + j) * period
+                           for j, x in enumerate(stamps[k:k + EDF_LOOKAHEAD]) if x is not None)
+                if late > period / 2:
+                    r += round(late / period)
+            base.append(s - r * period)
+        recs.append(r)
+    return recs
+
+def _edf_layout(stamps: list[list[float | None]]) -> tuple[float, float, list[list[int]]]:
+    """(first frame stamp, frame period, record index per frame) for all channels.
+    The period is the stamp span over the record span, pooled over the channels
+    and refitted from the placement until that settles; the final placement uses
+    the period as the header writes it."""
+    firsts = [st[0] for st in stamps]   # a channel's first frame always starts a burst
+    t0 = min(s for s in firsts if s is not None)
+
+    def place(period: float) -> list[list[int]]:
+        return [_edf_place(st, round(((s or t0) - t0) / period), period)
+                for st, s in zip(stamps, firsts, strict=True)]
+
+    def fit(recs: list[list[int]]) -> float:
+        span = steps = 0.0
+        for st, rc in zip(stamps, recs, strict=True):
+            k = max(i for i, s in enumerate(st) if s is not None)
+            span += (st[k] or 0.0) - (st[0] or 0.0)
+            steps += rc[k] - rc[0]
+        return span / steps if steps else FRAME_PERIOD_S
+
+    period = FRAME_PERIOD_S
+    recs = place(period)
+    for _ in range(5):
+        period = fit(recs)
+        placed = place(period)
+        if placed == recs:
+            break
+        recs = placed
+    return t0, period, place(float(_edf_duration(period)))
+
+def _edf_label(physio_id: str) -> str:
+    if physio_id.startswith(EEG_WAVE_ID + "_"): return physio_id[len(EEG_WAVE_ID) + 1:]  # EEG1 / EEG2
+    return physio_id[4:] if physio_id.startswith("NOM_") else physio_id
+
+def _edf_physio_ids(ids: list[str]) -> list[str]:
+    """The waveform ids an EDF carries: the combined EEG wave only where the
+    session has no per-channel split (recorded before WOR-1008)."""
+    split = eeg_channel_id(EEG_WAVE_ID, 1) in ids
+    return [i for i in ids if not (split and i == EEG_WAVE_ID)]
+
+def _edf_write(o: BinaryIO, chans: list[_EdfChannel], patient: str, recording: str) -> dict[str, Any]:
+    """Lay the channels' frames onto records and write the EDF to o. Every channel
+    must be flushed. Returns the export stats."""
+    layouts = [c.frames() for c in chans]
+    t0, period, recs = _edf_layout([st for _, _, st, _ in layouts])
+    dur_s = _edf_duration(period)
+    dur = float(dur_s)
+    sprs = [spr for _, spr, _, _ in layouts]
+    n_records = max(rc[-1] for rc in recs) + 1
+    start = datetime.fromtimestamp(t0, UTC)
+    ns = len(chans)
+
+    o.write(_edf_ascii("0", 8))                                       # version
+    o.write(_edf_ascii(patient, 80))                                  # patient (anonymous)
+    o.write(_edf_ascii(recording, 80))
+    o.write(_edf_ascii(start.strftime("%d.%m.%y"), 8))                # to the second: plain EDF has
+    o.write(_edf_ascii(start.strftime("%H.%M.%S"), 8))                # no finer start (start_utc is exact)
+    o.write(_edf_ascii(256 * (ns + 1), 8))                            # header bytes
+    o.write(_edf_ascii("", 44))                                       # reserved (plain EDF)
+    o.write(_edf_ascii(n_records, 8))
+    o.write(_edf_ascii(dur_s, 8))                                     # record duration, s
+    o.write(_edf_ascii(ns, 4))
+    for c in chans: o.write(_edf_ascii(_edf_label(c.physio_id), 16))
+    for _c in chans: o.write(_edf_ascii("", 80))                       # transducer
+    for _c in chans: o.write(_edf_ascii("", 8))                        # physical dimension (monitor units)
+    for c in chans: o.write(_edf_num(-c.pabs, 8))
+    for c in chans: o.write(_edf_num(c.pabs, 8))
+    for _c in chans: o.write(_edf_ascii(-EDF_DIG_MAX, 8))
+    for _c in chans: o.write(_edf_ascii(EDF_DIG_MAX, 8))
+    for _c in chans: o.write(_edf_ascii("", 80))                       # prefiltering
+    for spr in sprs: o.write(_edf_ascii(spr, 8))
+    for _c in chans: o.write(_edf_ascii("", 32))                       # reserved
+
+    for c in chans:
+        c.f.seek(0)
+    nxt = [0] * ns
+    for rec in range(n_records):
+        for i, c in enumerate(chans):
+            k, spr = nxt[i], sprs[i]
+            if k < len(recs[i]) and recs[i][k] == rec:
+                n = layouts[i][3][k]
+                o.write(c.f.read(2 * n))
+                o.write(bytes(2 * (spr - n)))
+                nxt[i] = k + 1
+            else:
+                o.write(bytes(2 * spr))
+
+    stats = []
+    for c, (frame_rows, spr, _, counts), rc in zip(chans, layouts, recs, strict=True):
+        samples, frames = sum(counts), len(counts)
+        stats.append({
+            "physio_id": c.physio_id,
+            "label": _edf_label(c.physio_id),
+            "rate_hz": round(spr / dur, 3),
+            "samples_per_record": spr,
+            "frame_rows": frame_rows,
+            "source_rows": sum(c.rows),
+            "copy_rows_dropped": c.copy_rows,
+            "samples": samples,
+            "padded_samples": frames * spr - samples,
+            "flat_records": n_records - frames,
+            "missing_frames": rc[-1] - rc[0] + 1 - frames,
+            "frames": frames,
+        })
+    return {"n_records": n_records, "start_utc": start.isoformat(), "record_duration_s": dur,
+            "frame_period_s": round(period, 7), "channels": stats}
 
 async def _export_session_edf(session_id: int) -> dict[str, Any]:
-    """Build <package>/waveforms.edf, regenerated fresh on every call."""
+    """Build <package>/waveforms.edf and its waveforms.edf.json stats, regenerated
+    fresh on every call."""
     async with db_pool.acquire() as conn:
         r = await conn.fetchrow("SELECT * FROM sessions WHERE id = $1", session_id)
         if not r:
             return {"ok": False, "error": "not found"}
         end = r["ended_at"] or datetime.now(UTC)
-
-        chans = []
-        for q in await conn.fetch(QUALITY_WAVE_SQL, r["started_at"], end):
-            lim = await conn.fetchrow(
-                "SELECT min(value) AS vmin, max(value) AS vmax FROM patient_waveforms "
-                "WHERE physio_id = $1 AND time BETWEEN $2 AND $3",
-                q["physio_id"], r["started_at"], end)
-            pabs = max(abs(lim["vmin"]), abs(lim["vmax"]), 1e-9)
-            chans.append({"physio_id": q["physio_id"], "spr": int(q["rate_hz"]),
-                          "first_sec": q["first_sec"], "last_sec": q["last_sec"], "pabs": pabs})
-        if not chans:
+        lims = await conn.fetch(
+            "SELECT physio_id, min(value) AS vmin, max(value) AS vmax FROM patient_waveforms "
+            "WHERE time BETWEEN $1 AND $2 GROUP BY physio_id ORDER BY physio_id",
+            r["started_at"], end)
+        if not lims:
             return {"ok": False, "error": "session has no waveform data"}
-
-        t0 = min(c["first_sec"] for c in chans)
-        t0_epoch = int(t0.timestamp())
-        n_records = int(max(c["last_sec"] for c in chans).timestamp()) - t0_epoch + 1
+        keep = set(_edf_physio_ids([q["physio_id"] for q in lims]))
+        lims = [q for q in lims if q["physio_id"] in keep]
 
         out = _session_package_dir(r)
         out.mkdir(parents=True, exist_ok=True)
@@ -1348,12 +1747,12 @@ async def _export_session_edf(session_id: int) -> dict[str, Any]:
 
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=str(SESSIONS_DIR)) as tmpdir:
-            for i, ch in enumerate(chans):
-                scale = EDF_DIG_MAX / ch["pabs"]
-                ch["tmp"] = Path(tmpdir) / f"ch{i}.raw"
-                with open(ch["tmp"], "wb") as f:
-                    f.truncate(n_records * ch["spr"] * 2)  # sparse: unwritten == digital 0 == physical 0
-                    sec_idx, buf = None, []
+            chans: list[_EdfChannel] = []
+            try:
+                for i, q in enumerate(lims):
+                    pabs = max(abs(q["vmin"]), abs(q["vmax"]), 1e-9)
+                    ch = _EdfChannel(q["physio_id"], pabs, open(Path(tmpdir) / f"ch{i}.raw", "w+b"))
+                    chans.append(ch)
                     async with conn.transaction():
                         # A whole VSCapture frame shares one millisecond stamp, so
                         # ORDER BY time alone leaves intra-frame sample order to the
@@ -1362,51 +1761,17 @@ async def _export_session_edf(session_id: int) -> dict[str, Any]:
                         async for x in conn.cursor(
                                 "SELECT time, value FROM patient_waveforms "
                                 "WHERE physio_id = $1 AND time BETWEEN $2 AND $3 ORDER BY time, ctid",
-                                ch["physio_id"], r["started_at"], end, prefetch=EXPORT_BATCH):
-                            idx = int(x["time"].timestamp()) - t0_epoch
-                            if idx != sec_idx:
-                                _edf_flush_second(f, sec_idx, n_records, ch["spr"], buf)
-                                sec_idx, buf = idx, []
-                            v = int(round(x["value"] * scale))
-                            buf.append(max(-EDF_DIG_MAX, min(EDF_DIG_MAX, v)))
-                    _edf_flush_second(f, sec_idx, n_records, ch["spr"], buf)
-
-            ns = len(chans)
-            with open(edf_path, "wb") as o:
-                o.write(_edf_ascii("0", 8))                                       # version
-                o.write(_edf_ascii(r["subject_code"] or "X", 80))                 # patient (anonymous)
-                o.write(_edf_ascii(f"VSCC session {r['id']} (times UTC) {r['label']}", 80))
-                o.write(_edf_ascii(t0.strftime("%d.%m.%y"), 8))
-                o.write(_edf_ascii(t0.strftime("%H.%M.%S"), 8))
-                o.write(_edf_ascii(256 * (ns + 1), 8))                            # header bytes
-                o.write(_edf_ascii("", 44))                                       # reserved (plain EDF)
-                o.write(_edf_ascii(n_records, 8))
-                o.write(_edf_ascii(1, 8))                                         # record duration, s
-                o.write(_edf_ascii(ns, 4))
-                for c in chans:
-                    pid = c["physio_id"]
-                    o.write(_edf_ascii(pid[4:] if pid.startswith("NOM_") else pid, 16))
-                for _c in chans: o.write(_edf_ascii("", 80))                       # transducer
-                for _c in chans: o.write(_edf_ascii("", 8))                        # physical dimension (monitor units)
-                for c in chans: o.write(_edf_num(-c["pabs"], 8))
-                for c in chans: o.write(_edf_num(c["pabs"], 8))
-                for _c in chans: o.write(_edf_ascii(-EDF_DIG_MAX, 8))
-                for _c in chans: o.write(_edf_ascii(EDF_DIG_MAX, 8))
-                for _c in chans: o.write(_edf_ascii("", 80))                       # prefiltering
-                for c in chans: o.write(_edf_ascii(c["spr"], 8))
-                for _c in chans: o.write(_edf_ascii("", 32))                       # reserved
-                handles = [open(c["tmp"], "rb") for c in chans]
-                try:
-                    for _ in range(n_records):
-                        for h, c in zip(handles, chans, strict=True):
-                            o.write(h.read(c["spr"] * 2))
-                finally:
-                    for h in handles:
-                        h.close()
-
-    return {"ok": True, "path": str(edf_path), "n_records": n_records,
-            "start_utc": t0.isoformat(),
-            "channels": [{"physio_id": c["physio_id"], "rate_hz": c["spr"]} for c in chans]}
+                                ch.physio_id, r["started_at"], end, prefetch=EXPORT_BATCH):
+                            ch.add(x["time"].timestamp(), x["value"])
+                    ch.flush()
+                with open(edf_path, "wb") as o:
+                    stats = _edf_write(o, chans, r["subject_code"] or "X",
+                                       f"VSCC session {r['id']} (times UTC) {r['label']}")
+            finally:
+                for ch in chans:
+                    ch.f.close()
+    (out / "waveforms.edf.json").write_text(json.dumps(stats, indent=2))
+    return {"ok": True, "path": str(edf_path), **stats}
 
 @app.get("/api/sessions/{session_id}/edf")
 async def download_session_edf(session_id: int):
