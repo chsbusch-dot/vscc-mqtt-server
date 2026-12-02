@@ -15,6 +15,15 @@
 name: vscc
 
 services:
+  # !!! DEV / LAN-ONLY BROKER: ANYONE WHO REACHES IT CAN PUBLISH !!!
+  # No authentication and no ACL here: any client on 1883 or 8083 can publish
+  # to mp50/... and inject fake vitals into the dashboard and the database.
+  # That is deliberate for this single-file install: it has no repo checkout to
+  # mount an ACL from, and the dev tools (VSCaptureCLI's MQTT mode, the
+  # dashboard-client demo and screenshot scripts) publish straight to it.
+  # Production (compose.production.yml on .212) adds deploy/emqx-acl.conf
+  # (WOR-1092): there only the stack-internal 1883 listener may publish and
+  # /mqtt is subscribe-only. Keep this stack on a trusted network (WOR-1096).
   emqx:
     image: emqx/emqx:6.3.2
     ports:
