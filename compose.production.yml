@@ -15,6 +15,9 @@
 #    18083 and Postgres 5432 stay stack-internal;
 #  - EMQX gets an ACL (deploy/emqx-acl.conf, WOR-1092): only the stack-internal
 #    1883 listener may publish, the websocket behind /mqtt may only subscribe;
+#  - EMQX runs only the listeners the stack uses, tcp:default (1883) and
+#    ws:default (8083). The image's ssl:default (8883) and wss:default (8084)
+#    are switched off (WOR-1096): never published or proxied, TLS ends at caddy;
 #  - TimescaleDB lives on its OWN disk, bind-mounted from /srv/vscc-data (homelab
 #    mounts it by UUID, nofail). create_host_path: false makes a missing mount
 #    fail closed instead of silently filling the root disk. Session exports
@@ -37,6 +40,10 @@ services:
     image: emqx/emqx:6.3.2@sha256:a2dc77317eff45a966f11efefaa89b90c790ae031463da2a6f23051ed2d5dc69
     container_name: vscc-emqx
     ports: !reset []
+    environment:
+      # unused listeners off (WOR-1096); the worker uses tcp, nginx /mqtt uses ws
+      EMQX_LISTENERS__SSL__DEFAULT__ENABLE: "false"
+      EMQX_LISTENERS__WSS__DEFAULT__ENABLE: "false"
     volumes:
       - vscc-emqx-data:/opt/emqx/data
       # read at boot only; vscc-up.sh restarts EMQX with the worker when it changes

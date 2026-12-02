@@ -65,6 +65,16 @@ def test_production_overlay_mounts_the_acl_read_only() -> None:
     assert f"- {MOUNT}" in emqx
 
 
+def test_production_overlay_disables_the_unused_tls_listeners() -> None:
+    # WOR-1096: TLS ends at caddy; only tcp (worker) and ws (nginx /mqtt) run
+    text = PROD.read_text()
+    emqx = text.split("\n  emqx:\n", 1)[1].split("\n  timescaledb:\n", 1)[0]
+    for listener in ("SSL", "WSS"):
+        assert f'EMQX_LISTENERS__{listener}__DEFAULT__ENABLE: "false"' in emqx
+    for listener in ("TCP", "WS"):
+        assert f"EMQX_LISTENERS__{listener}__DEFAULT" not in emqx
+
+
 def test_emqx_never_restarts_without_the_worker() -> None:
     # WOR-840: the worker does not reconnect to a restarted broker
     restarts = [
