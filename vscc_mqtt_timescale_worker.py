@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import aiofiles
 import aiomqtt
 import asyncpg
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from prometheus_client import (
@@ -1151,8 +1151,17 @@ def _session_package_dir(r, deidentify: bool = False) -> Path:
     slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in (r["label"] or "session"))[:60].strip("-") or "session"
     return SESSIONS_DIR / f"{r['started_at'].strftime('%Y%m%d-%H%M')}_{r['id']}_{slug}"
 
+def _refuse_overwrite(existing: Path, what: str) -> None:
+    """A re-export after retention dropped rows would replace a complete package
+    with a partial one (WOR-1011), so an existing package is never overwritten."""
+    raise HTTPException(
+        status_code=409,
+        detail=f"{what} already exists at {existing}; refusing to overwrite it "
+               "(rows may have been pruned since). Move or delete it to re-export.")
+
 async def _export_session_files(session_id: int, deidentify: bool = False,
-                                base_dir: Path | None = None) -> dict[str, Any]:
+                                base_dir: Path | None = None,
+                                reuse_existing: bool = False) -> dict[str, Any]:
     """Write session.json + numerics/waveforms CSV (and Parquet when pyarrow is
     present). Rows are streamed from the DB with a cursor in fixed-size batches,
     so multi-GB sessions export with flat memory. base_dir overrides SESSIONS_DIR
@@ -1178,6 +1187,10 @@ async def _export_session_files(session_id: int, deidentify: bool = False,
         out = _session_package_dir(r, deidentify)
         if base_dir is not None:
             out = base_dir / out.name
+        elif (out / "session.json").exists():
+            if reuse_existing:
+                return {"ok": True, "path": str(out), "reused": True}
+            _refuse_overwrite(out, "export package")
         out.mkdir(parents=True, exist_ok=True)
 
         files, counts = [], {}
@@ -1270,7 +1283,7 @@ async def download_session(session_id: int, deidentify: bool = False):
     GB-scale packages never have to fit in memory (fresh export to disk, then a
     chunked streaming zip of the directory). deidentify=1 → share-safe package
     (relative timestamps, stripped label/subject/notes)."""
-    result = await _export_session_files(session_id, deidentify)
+    result = await _export_session_files(session_id, deidentify, reuse_existing=True)
     if not result.get("ok"):
         return result
     import zipfile as _zf
@@ -1724,13 +1737,19 @@ def _edf_write(o: BinaryIO, chans: list[_EdfChannel], patient: str, recording: s
     return {"n_records": n_records, "start_utc": start.isoformat(), "record_duration_s": dur,
             "frame_period_s": round(period, 7), "channels": stats}
 
-async def _export_session_edf(session_id: int) -> dict[str, Any]:
-    """Build <package>/waveforms.edf and its waveforms.edf.json stats, regenerated
-    fresh on every call."""
+async def _export_session_edf(session_id: int, reuse_existing: bool = False) -> dict[str, Any]:
+    """Build <package>/waveforms.edf and its waveforms.edf.json stats. Never
+    overwrites an existing EDF (409), or returns it when reuse_existing."""
     async with db_pool.acquire() as conn:
         r = await conn.fetchrow("SELECT * FROM sessions WHERE id = $1", session_id)
         if not r:
             return {"ok": False, "error": "not found"}
+        out = _session_package_dir(r)
+        edf_path = out / "waveforms.edf"
+        if edf_path.exists():
+            if reuse_existing:
+                return {"ok": True, "path": str(edf_path), "reused": True}
+            _refuse_overwrite(edf_path, "EDF export")
         end = r["ended_at"] or datetime.now(UTC)
         lims = await conn.fetch(
             "SELECT physio_id, min(value) AS vmin, max(value) AS vmax FROM patient_waveforms "
@@ -1741,9 +1760,7 @@ async def _export_session_edf(session_id: int) -> dict[str, Any]:
         keep = set(_edf_physio_ids([q["physio_id"] for q in lims]))
         lims = [q for q in lims if q["physio_id"] in keep]
 
-        out = _session_package_dir(r)
         out.mkdir(parents=True, exist_ok=True)
-        edf_path = out / "waveforms.edf"
 
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=str(SESSIONS_DIR)) as tmpdir:
@@ -1776,7 +1793,7 @@ async def _export_session_edf(session_id: int) -> dict[str, Any]:
 @app.get("/api/sessions/{session_id}/edf")
 async def download_session_edf(session_id: int):
     """Waveforms as EDF for EEG/biosignal toolchains (EDFbrowser, MNE, ...)."""
-    result = await _export_session_edf(session_id)
+    result = await _export_session_edf(session_id, reuse_existing=True)
     if not result.get("ok"):
         return result
     path = Path(result["path"])
