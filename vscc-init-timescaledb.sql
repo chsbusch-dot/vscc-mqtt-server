@@ -53,4 +53,6 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS keep BOOLEAN NOT NULL DEFAULT FALS
 
 -- 7. Retention: no stock retention policy. The worker installs the keep-aware
 -- retention job (vscc_retention_plan / vscc_retention_job) on start, using
--- vscc_settings.retention_hours.
+-- vscc_settings.retention_hours. The same job trims patient_waveforms_1min
+-- (WOR-1021). Never refresh_continuous_aggregate by hand over old ranges: use
+-- CALL vscc_refresh_cagg(start, end), see deploy/README.md.

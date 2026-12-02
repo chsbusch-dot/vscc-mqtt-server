@@ -340,3 +340,160 @@ async def test_retention_job_refuses_a_missing_or_non_positive_window(tsdb, conf
     async with tsdb.acquire() as conn:
         with pytest.raises(asyncpg.PostgresError, match="drop_after must be a positive interval"):
             await conn.execute(f"CALL vscc_retention_job(0, '{config}')")
+
+
+# --- Aggregate retention (WOR-1021) ---
+
+def reference_cagg_action(bucket: datetime, sessions: list[Sess], raw_chunks: list[tuple[datetime, datetime]],
+                          drop_after: timedelta, as_of: datetime) -> str:
+    """Python twin of vscc_cagg_retention_plan for one 1-minute bucket: past the
+    window it goes unless a kept session overlaps it or a raw chunk still holds it."""
+    end = bucket + timedelta(minutes=1)
+    if end > as_of - drop_after:
+        return "in-window"
+    for s in sessions:
+        s_end = s.ended_at or datetime.max.replace(tzinfo=UTC)
+        if s.keep and s.started_at < end and s_end >= bucket:
+            return "keep"
+    if any(start < end and stop > bucket for start, stop in raw_chunks):
+        return "keep"
+    return "drop"
+
+
+def test_reference_cagg_rule():
+    kept = Sess(D + timedelta(hours=1), D + timedelta(hours=2), keep=True)
+    old = D + 10 * DAY
+    assert reference_cagg_action(D + timedelta(hours=1, minutes=30), [kept], [], H72, old) == "keep"
+    assert reference_cagg_action(D + timedelta(hours=3), [kept], [], H72, old) == "drop"
+    assert reference_cagg_action(D + timedelta(hours=3), [kept], [(D, D + DAY)], H72, old) == "keep"
+    # The bucket holding ended_at overlaps; the one after it does not.
+    assert reference_cagg_action(D + timedelta(hours=2), [kept], [], H72, old) == "keep"
+    assert reference_cagg_action(D + timedelta(hours=2, minutes=1), [kept], [], H72, old) == "drop"
+    assert reference_cagg_action(old - H72 - timedelta(seconds=30), [], [], H72, old) == "in-window"
+
+
+async def test_apply_retention_installs_cagg_retention_and_refresh_guard(monkeypatch):
+    conn = RecordingConn()
+    monkeypatch.setattr(w, "db_pool", RecordingPool(conn))
+    await w.apply_retention(72)
+    queries = [q for q, _ in conn.calls]
+    assert any(q.startswith("CREATE OR REPLACE FUNCTION vscc_cagg_retention_plan(") for q in queries)
+    assert any(q.startswith("CREATE OR REPLACE FUNCTION vscc_cagg_retention(") for q in queries)
+    assert any(q.startswith("CREATE OR REPLACE PROCEDURE vscc_refresh_cagg(") for q in queries)
+    add = next(i for i, q in enumerate(queries) if "add_job" in q)
+    assert all(i < add for i, q in enumerate(queries) if q.startswith("CREATE OR REPLACE"))
+    assert "PERFORM vscc_cagg_retention(drop_after);" in " ".join(w.RETENTION_JOB_SQL.split())
+
+
+async def _cagg_by_bucket(conn) -> dict[datetime, int]:
+    return {r["bucket"]: r["n"] for r in await conn.fetch(
+        f"SELECT bucket, count(*) AS n FROM {w.CAGG_NAME} GROUP BY bucket")}
+
+
+async def _mat_chunks(conn) -> list[datetime]:
+    return [r[0] for r in await conn.fetch(
+        "SELECT c.range_start FROM timescaledb_information.chunks c "
+        "JOIN timescaledb_information.continuous_aggregates a "
+        "ON a.materialization_hypertable_name = c.hypertable_name "
+        f"WHERE a.view_name = '{w.CAGG_NAME}' ORDER BY 1")]
+
+
+async def _paused_retention(tsdb):
+    await w.apply_retention(72)
+    async with tsdb.acquire() as conn:
+        await conn.execute("SELECT alter_job(job_id, scheduled => false) FROM timescaledb_information.jobs "
+                           "WHERE proc_name IN ('vscc_retention_job', 'policy_refresh_continuous_aggregate')")
+
+
+@needs_tsdb
+async def test_cagg_retention_keeps_kept_sessions_and_drops_old_unkept_rows(tsdb):
+    await _paused_retention(tsdb)
+    async with tsdb.acquire() as conn:
+        now = await conn.fetchval("SELECT now()")
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+        def at(n: int, hours: float) -> datetime:
+            return today - n * DAY + timedelta(hours=hours)
+
+        sessions = [
+            Sess(at(10, 1), at(10, 2), keep=True),    # kept: survives, with its raw chunk
+            Sess(at(8, 1), at(8, 2), keep=False),     # unkept: raw and aggregate go
+            Sess(at(20, 1), at(20, 2), keep=False),   # kept only after its raw is gone (below)
+        ]
+        ids = [await conn.fetchval("INSERT INTO sessions (started_at, ended_at, keep) VALUES ($1, $2, $3) "
+                                   "RETURNING id", s.started_at, s.ended_at, s.keep) for s in sessions]
+        stamps = [at(40, 1.5),                       # alone in an old aggregate chunk
+                  at(20, 1.5), at(20, 5),            # inside / outside session 3
+                  at(10, 1.5), at(10, 5),            # inside kept session 1 / same raw chunk, outside it
+                  at(8, 1.5), at(14, 3), now - timedelta(minutes=5)]
+        await conn.executemany("INSERT INTO patient_waveforms (time, physio_id, value) VALUES ($1, $2, 1)",
+                               [(t, p) for t in stamps for p in ("A", "B")])
+        await conn.execute(f"CALL refresh_continuous_aggregate('{w.CAGG_NAME}', $1::timestamptz, $2::timestamptz)",
+                           at(41, 0), now)
+        # Session 3's raw chunk went before keep existed (pre-WOR-1015); keep it now.
+        await conn.execute("SELECT drop_chunks('patient_waveforms', older_than => $1::timestamptz, "
+                           "newer_than => $2::timestamptz)", at(19, 0), at(20, 0))
+        await conn.execute("UPDATE sessions SET keep = TRUE WHERE id = $1", ids[2])
+        sessions[2].keep = True
+
+        before = await _cagg_by_bucket(conn)
+        assert sum(before.values()) == 2 * len(stamps)
+        mat_before = await _mat_chunks(conn)
+
+        # The job's result matches the Python twin, computed against the raw
+        # chunks its raw step left.
+        await conn.execute("""CALL vscc_retention_job(0, '{"drop_after": "72 hours"}')""")
+        raw_left = [(r[0], r[1]) for r in await conn.fetch(
+            "SELECT range_start, range_end FROM timescaledb_information.chunks "
+            "WHERE hypertable_name = 'patient_waveforms'")]
+        after = await _cagg_by_bucket(conn)
+
+    def bucket(t: datetime) -> datetime:
+        return t.replace(second=0, microsecond=0)
+
+    expected = {b: n for b, n in before.items()
+                if reference_cagg_action(b, sessions, raw_left, H72, now) != "drop"}
+    assert after == expected
+    assert bucket(at(10, 1.5)) in after and bucket(at(10, 5)) in after    # kept session, its raw chunk
+    assert bucket(at(20, 1.5)) in after                                   # kept, raw long gone
+    for gone in (at(40, 1.5), at(20, 5), at(8, 1.5), at(14, 3)):
+        assert bucket(gone) not in after
+    async with tsdb.acquire() as conn:
+        mat_after = await _mat_chunks(conn)
+        # The aggregate chunk that held only day -40 was emptied and handed back.
+        assert len(mat_after) == len(mat_before) - 1
+        # Idempotent, and lowering retention never drops a kept session's rows.
+        await conn.execute("""CALL vscc_retention_job(0, '{"drop_after": "1 hour"}')""")
+        lowered = await _cagg_by_bucket(conn)
+    for t in (at(10, 1.5), at(20, 1.5)):
+        assert lowered[bucket(t)] == before[bucket(t)]
+
+
+@needs_tsdb
+async def test_refresh_guard_refuses_ranges_without_raw_data(tsdb):
+    await _paused_retention(tsdb)
+    async with tsdb.acquire() as conn:
+        now = await conn.fetchval("SELECT now()")
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        old, recent = today - 10 * DAY, today - DAY
+        await conn.executemany("INSERT INTO patient_waveforms (time, physio_id, value) VALUES ($1, 'A', 1)",
+                               [(old + timedelta(hours=1, minutes=m),) for m in range(3)]
+                               + [(recent + timedelta(hours=1, minutes=m),) for m in range(3)])
+        await conn.execute(f"CALL refresh_continuous_aggregate('{w.CAGG_NAME}', $1::timestamptz, $2::timestamptz)",
+                           old, today)
+        await conn.execute("SELECT drop_chunks('patient_waveforms', older_than => $1::timestamptz)", old + DAY)
+        assert sum((await _cagg_by_bucket(conn)).values()) == 6
+
+        with pytest.raises(asyncpg.PostgresError, match="vscc_refresh_cagg: refused"):
+            await conn.execute("CALL vscc_refresh_cagg($1, $2)", old, today)
+        assert sum((await _cagg_by_bucket(conn)).values()) == 6
+        # Where the raw chunk is still there, the guarded refresh goes through.
+        await conn.execute("CALL vscc_refresh_cagg($1, $2)", recent, today)
+        assert sum((await _cagg_by_bucket(conn)).values()) == 6
+        with pytest.raises(asyncpg.PostgresError, match="window_start < window_end"):
+            await conn.execute("CALL vscc_refresh_cagg($1, $2)", today, old)
+
+        # The trap the guard exists for: an unguarded refresh deletes the rows.
+        await conn.execute(f"CALL refresh_continuous_aggregate('{w.CAGG_NAME}', $1::timestamptz, $2::timestamptz)",
+                           old, old + DAY)
+        assert sum((await _cagg_by_bucket(conn)).values()) == 3
