@@ -166,3 +166,34 @@ def test_wave_quality_sample_bounds_cover_the_last_second():
     q = w._wave_quality(_quality_row(64, 10, 625))
     assert q["first_sample"] == _T.timestamp()
     assert q["last_sample"] == _T.timestamp() + 10
+
+
+# --- _session_action (auto-session manager, WOR-1035 manual-stop hold) --------
+
+_GAP = timedelta(minutes=3)
+_NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+_FRESH = _NOW - timedelta(seconds=5)
+_QUIET = _NOW - timedelta(minutes=10)
+
+
+def test_session_action_opens_when_data_flows_and_no_session():
+    assert w._session_action(_NOW, _FRESH, _GAP, has_open=False, hold=False) == ("open", False)
+
+
+def test_session_action_closes_open_session_after_gap():
+    assert w._session_action(_NOW, _QUIET, _GAP, has_open=True, hold=False) == ("close", False)
+
+
+def test_session_action_idle_while_recording():
+    assert w._session_action(_NOW, _FRESH, _GAP, has_open=True, hold=False) == (None, False)
+
+
+def test_session_action_manual_stop_hold_blocks_reopen_while_data_flows():
+    # After an explicit stop the monitor keeps sending: no new auto-session.
+    assert w._session_action(_NOW, _FRESH, _GAP, has_open=False, hold=True) == (None, True)
+
+
+def test_session_action_gap_releases_manual_stop_hold():
+    assert w._session_action(_NOW, _QUIET, _GAP, has_open=False, hold=True) == (None, False)
+    # ...so the next case's data opens a session again.
+    assert w._session_action(_NOW, _FRESH, _GAP, has_open=False, hold=False) == ("open", False)
