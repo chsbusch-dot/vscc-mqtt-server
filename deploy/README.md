@@ -130,6 +130,32 @@ SELECT * FROM vscc_retention_plan('72 hours');                       -- as of no
 SELECT * FROM vscc_retention_plan('72 hours', now() + interval '1 day'); -- tomorrow's run
 ```
 
+The same job then trims the 1-minute aggregate `patient_waveforms_1min`
+(WOR-1021), per 1-minute bucket because its chunks span weeks: a bucket that ended
+more than `retention_hours` ago is deleted unless a kept session overlaps it or a
+raw `patient_waveforms` chunk still holds its source rows. Aggregate chunks left
+empty past the window are dropped. Dry run, read only:
+
+```sql
+SELECT action, reason, count(*) AS buckets, sum(rows) AS rows
+FROM vscc_cagg_retention_plan('72 hours') GROUP BY 1, 2;
+```
+
+### Never refresh the aggregate by hand over old ranges
+
+`CALL refresh_continuous_aggregate('patient_waveforms_1min', ...)` recomputes the
+window from raw data. Where retention already dropped the raw chunks it finds
+nothing and **deletes the aggregate rows** there, kept sessions included (tested:
+205 rows became 104). The scheduled refresh policy is safe (it only touches
+now-1h..now-1min). For a manual refresh use the guard, outside a transaction:
+
+```sql
+CALL vscc_refresh_cagg('2026-11-01 00:00+00', '2026-11-02 00:00+00');
+```
+
+It refuses with `vscc_refresh_cagg: refused` when any aggregate row in the window
+has no raw chunk under it, and otherwise runs the refresh.
+
 Lowering `retention_hours` never drops a kept chunk. Kept chunks grow the disk
 until the session is un-kept. The data disk was sized
 at about 2x the restored history, so watch it:

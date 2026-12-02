@@ -707,6 +707,126 @@ BEGIN
         PERFORM drop_chunks(format('public.%I', p.hypertable)::regclass, older_than => p.range_end, newer_than => p.range_start);
         RAISE LOG 'vscc_retention_job: dropped % [%, %)', p.chunk, p.range_start, p.range_end;
     END LOOP;
+    -- Then the 1-minute aggregate (WOR-1021). It runs after the raw drops, so
+    -- its "raw chunk still holds it" test sees what this run left.
+    PERFORM vscc_cagg_retention(drop_after);
+END
+$$
+"""
+
+# Keep-aware retention for the continuous aggregate patient_waveforms_1min
+# (WOR-1021). Dropping raw chunks leaves the aggregate's rows in place (its
+# refresh window is now-1h..now-1min), so without this it grows forever. Its
+# materialization chunks span weeks, so whole-chunk drops would keep nearly
+# everything: the rule works per 1-minute bucket instead. A bucket past the
+# window goes unless a kept session overlaps it or a raw waveform chunk still
+# holds its source rows (so the aggregate never has less than the raw data it
+# summarises). Dry run, read only:
+#   SELECT action, count(*), sum(rows) FROM vscc_cagg_retention_plan('72 hours') GROUP BY 1;
+CAGG_NAME = "patient_waveforms_1min"
+
+CAGG_RETENTION_PLAN_SQL = """
+CREATE OR REPLACE FUNCTION vscc_cagg_retention_plan(drop_after interval, as_of timestamptz DEFAULT now())
+RETURNS TABLE (bucket timestamptz, rows bigint, action text, reason text)
+LANGUAGE sql STABLE AS $$
+    WITH raw AS (
+        SELECT c.range_start, c.range_end FROM timescaledb_information.chunks c
+        WHERE c.hypertable_schema = 'public' AND c.hypertable_name = 'patient_waveforms'
+    ), b AS (
+        SELECT a.bucket, count(*) AS rows FROM public.patient_waveforms_1min a GROUP BY a.bucket
+    )
+    SELECT b.bucket, b.rows,
+           CASE WHEN b.bucket + interval '1 minute' > as_of - drop_after THEN 'in-window'
+                WHEN k.ids IS NOT NULL OR r.held THEN 'keep'
+                ELSE 'drop' END,
+           CASE WHEN b.bucket + interval '1 minute' > as_of - drop_after THEN 'ends inside the retention window'
+                WHEN k.ids IS NOT NULL THEN 'overlaps kept session ' || k.ids
+                WHEN r.held THEN 'raw chunk still holds it'
+                ELSE 'older than the retention window, no kept session, raw gone' END
+    FROM b
+    -- Same overlap rule as vscc_retention_plan, on [bucket, bucket + 1 minute).
+    LEFT JOIN LATERAL (
+        SELECT string_agg(s.id::text, ',' ORDER BY s.id) AS ids
+        FROM sessions s
+        WHERE s.keep
+          AND s.started_at < b.bucket + interval '1 minute'
+          AND COALESCE(s.ended_at, 'infinity') >= b.bucket
+    ) k ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT TRUE AS held FROM raw
+        WHERE raw.range_start < b.bucket + interval '1 minute' AND raw.range_end > b.bucket
+        LIMIT 1
+    ) r ON TRUE
+    ORDER BY b.bucket
+$$
+"""
+
+CAGG_RETENTION_SQL = """
+CREATE OR REPLACE FUNCTION vscc_cagg_retention(drop_after interval)
+RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    mat regclass;
+    deleted bigint;
+    c record;
+    empty boolean;
+BEGIN
+    IF drop_after IS NULL OR drop_after <= interval '0' THEN
+        RAISE EXCEPTION 'vscc_cagg_retention: drop_after must be a positive interval, got %', drop_after;
+    END IF;
+    SELECT format('%I.%I', a.materialization_hypertable_schema, a.materialization_hypertable_name)::regclass
+      INTO STRICT mat
+      FROM timescaledb_information.continuous_aggregates a
+     WHERE a.view_schema = 'public' AND a.view_name = 'patient_waveforms_1min';
+    -- Rows of 'drop' buckets only. Deleting from the materialization hypertable
+    -- logs no invalidation, so no later refresh brings them back.
+    EXECUTE format('DELETE FROM %s m WHERE m.bucket IN '
+                   '(SELECT p.bucket FROM vscc_cagg_retention_plan($1) p WHERE p.action = ''drop'')', mat)
+      USING drop_after;
+    GET DIAGNOSTICS deleted = ROW_COUNT;
+    RAISE LOG 'vscc_cagg_retention: deleted % aggregate rows', deleted;
+    -- Then hand back materialization chunks past the window that are now empty.
+    FOR c IN SELECT ch.range_start, ch.range_end FROM timescaledb_information.chunks ch
+              WHERE format('%I.%I', ch.hypertable_schema, ch.hypertable_name)::regclass = mat
+                AND ch.range_end <= now() - drop_after LOOP
+        EXECUTE format('SELECT NOT EXISTS (SELECT 1 FROM %s WHERE bucket >= $1 AND bucket < $2)', mat)
+          INTO empty USING c.range_start, c.range_end;
+        IF empty THEN
+            PERFORM drop_chunks('public.patient_waveforms_1min', older_than => c.range_end, newer_than => c.range_start);
+            RAISE LOG 'vscc_cagg_retention: dropped empty aggregate chunk [%, %)', c.range_start, c.range_end;
+        END IF;
+    END LOOP;
+    RETURN deleted;
+END
+$$
+"""
+
+# Manual-refresh guard (WOR-1021). refresh_continuous_aggregate over a range whose
+# raw chunks were dropped DELETES the aggregate rows there (tested: 205 rows
+# became 104), because it recomputes them from raw data that is gone. Refresh by
+# hand only through this procedure, outside a transaction:
+#   CALL vscc_refresh_cagg('2026-11-01 00:00+00', '2026-11-02 00:00+00');
+# It refuses when any aggregate row in the window has no raw chunk under it.
+CAGG_REFRESH_GUARD_SQL = """
+CREATE OR REPLACE PROCEDURE vscc_refresh_cagg(window_start timestamptz, window_end timestamptz)
+LANGUAGE plpgsql AS $$
+DECLARE
+    orphan timestamptz;
+BEGIN
+    IF window_start IS NULL OR window_end IS NULL OR window_start >= window_end THEN
+        RAISE EXCEPTION 'vscc_refresh_cagg: need window_start < window_end, got [%, %)', window_start, window_end;
+    END IF;
+    SELECT min(a.bucket) INTO orphan
+      FROM public.patient_waveforms_1min a
+     WHERE a.bucket >= window_start AND a.bucket < window_end
+       AND NOT EXISTS (
+           SELECT 1 FROM timescaledb_information.chunks c
+            WHERE c.hypertable_schema = 'public' AND c.hypertable_name = 'patient_waveforms'
+              AND c.range_start <= a.bucket AND c.range_end >= a.bucket + interval '1 minute');
+    IF orphan IS NOT NULL THEN
+        RAISE EXCEPTION 'vscc_refresh_cagg: refused, raw data under the aggregate is gone from % on; '
+                        'a refresh would delete those aggregate rows (WOR-1021)', orphan;
+    END IF;
+    CALL refresh_continuous_aggregate('public.patient_waveforms_1min', window_start, window_end);
 END
 $$
 """
@@ -724,6 +844,9 @@ async def apply_retention(hours: int):
         async with conn.transaction():
             await conn.execute(RETENTION_PLAN_SQL)
             await conn.execute(RETENTION_JOB_SQL)
+            await conn.execute(CAGG_RETENTION_PLAN_SQL)
+            await conn.execute(CAGG_RETENTION_SQL)
+            await conn.execute(CAGG_REFRESH_GUARD_SQL)
             for table in RETENTION_TABLES:
                 await conn.execute(f"SELECT remove_retention_policy('{table}', if_exists => TRUE)")
             await conn.execute(
