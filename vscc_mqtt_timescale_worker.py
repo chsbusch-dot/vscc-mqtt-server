@@ -955,9 +955,29 @@ async def integrity_report():
 
 # --- 5. Sessions: auto-managed recording ranges over the data-time axis ---
 
+# Set by POST /api/sessions/{id}/stop (WOR-1035): an explicit stop must not be
+# undone by the auto-session manager reopening a session on the next tick while
+# the monitor keeps sending. The hold lasts until the capture goes quiet for a
+# full session gap (the case is over) or a manual start (POST /api/sessions).
+# In-memory only: a worker restart drops it and auto-sessions resume.
+_manual_stop_hold = False
+
+def _session_action(now: datetime, last_data: datetime, gap: timedelta,
+                    has_open: bool, hold: bool) -> tuple[str | None, bool]:
+    """Pure decision for one session_manager tick (data seen this process).
+    Returns (action, new_hold): action is "open", "close" or None."""
+    quiet = now - last_data > gap
+    if quiet:
+        # A full data gap ends the case: release any manual-stop hold.
+        return ("close" if has_open else None), False
+    if not has_open and not hold:
+        return "open", hold
+    return None, hold
+
 async def session_manager():
     """Opens a session when data starts flowing, closes it after a configurable
     silence (monitor off / case over). Runs forever; survives DB hiccups."""
+    global _manual_stop_hold
     while True:
         await asyncio.sleep(10)
         try:
@@ -973,12 +993,14 @@ async def session_manager():
                         await conn.execute("UPDATE sessions SET ended_at = GREATEST($1, started_at) WHERE id=$2", last, open_row["id"])
                         print(f"[Sessions] Closed stale session #{open_row['id']}")
                     continue
-                if now - last_data_time <= gap and open_row is None:
+                action, _manual_stop_hold = _session_action(
+                    now, last_data_time, gap, open_row is not None, _manual_stop_hold)
+                if action == "open":
                     row = await conn.fetchrow(
                         "INSERT INTO sessions (label, started_at) VALUES ($1, $2) RETURNING id",
                         _default_session_label(now), last_data_time)
                     print(f"[Sessions] Opened session #{row['id']}")
-                elif now - last_data_time > gap and open_row is not None:
+                elif action == "close" and open_row is not None:
                     await conn.execute("UPDATE sessions SET ended_at = GREATEST($1, started_at) WHERE id=$2", last_data_time, open_row["id"])
                     print(f"[Sessions] Closed session #{open_row['id']} (data gap)")
         except Exception as e:
@@ -1347,6 +1369,8 @@ async def create_session(payload: dict[str, Any] | None = None):
     label = payload.get("label") or _default_session_label(now)
     subject = str(payload.get("subject_code", ""))
     notes = str(payload.get("notes", ""))
+    global _manual_stop_hold
+    _manual_stop_hold = False  # a manual start resumes auto-sessions after a stop
     async with db_pool.acquire() as conn:
         await conn.execute("UPDATE sessions SET ended_at = GREATEST($1, started_at) WHERE ended_at IS NULL", now)
         r = await conn.fetchrow(
@@ -1357,7 +1381,10 @@ async def create_session(payload: dict[str, Any] | None = None):
 @app.post("/api/sessions/{session_id}/stop")
 async def stop_session(session_id: int):
     """Explicit 'Stop recording': closes an open session now. Pairs with the
-    named start above; auto-close on data silence still applies as a fallback."""
+    named start above; auto-close on data silence still applies as a fallback.
+    Holds the auto-session manager off until the next data gap or manual start,
+    so a monitor that keeps sending does not reopen a session 10 s later."""
+    global _manual_stop_hold
     now = datetime.now(UTC)
     async with db_pool.acquire() as conn:
         r = await conn.fetchrow("SELECT * FROM sessions WHERE id = $1", session_id)
@@ -1368,6 +1395,7 @@ async def stop_session(session_id: int):
         r = await conn.fetchrow(
             "UPDATE sessions SET ended_at = GREATEST($1, started_at) WHERE id = $2 RETURNING *",
             now, session_id)
+    _manual_stop_hold = True
     return _session_dict(r)
 
 @app.get("/api/sessions/{session_id}/signals")
