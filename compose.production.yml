@@ -74,7 +74,7 @@ services:
     logging: *logging
 
   capture:
-    image: ghcr.io/chsbusch-dot/vscc-capture:latest@sha256:b61b334e3323cd5985b251fadfe1394a290dede719e245350bcf25b09a588810
+    image: ghcr.io/chsbusch-dot/vscc-capture:latest@sha256:cc00cf55a94d69dcdce1fd87bc647c3b5c0f34284549d691afbedb7c03aef294
     container_name: vscc-capture
     # Bridge networking is enough: VSCapture's LAN mode is client-initiated UDP
     # to the monitor (association on port 24105, data back on the same flow), so
