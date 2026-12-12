@@ -1,3 +1,19 @@
 {
-  "disableArtifact": true
+  "disableArtifact": true,
+  "skillOverrides": {
+    "anthropic-skills:docs": "off",
+    "anthropic-skills:docx": "off",
+    "anthropic-skills:pptx": "off",
+    "anthropic-skills:xlsx": "off",
+    "anthropic-skills:google-workspace": "off",
+    "anthropic-skills:web-artifacts-builder": "off",
+    "anthropic-skills:skill-creator": "off",
+    "anthropic-skills:consolidate-memory": "off",
+    "anthropic-skills:setup-claude": "off",
+    "anthropic-skills:pdf": "name-only",
+    "anthropic-skills:chrome-browser": "name-only",
+    "anthropic-skills:built-in-browser": "name-only",
+    "anthropic-skills:computer-use": "name-only",
+    "anthropic-skills:deep-research": "name-only"
+  }
 }
