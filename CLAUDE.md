@@ -32,3 +32,7 @@ python -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 - **Tracking is in Linear, team WOR.** File follow-ups there; put `Closes WOR-#`
   in the PR body so it auto-closes on merge.
 - Never change repo visibility — only Chris does that.
+
+## Turned off here (WOR-1632)
+
+Artifact tools are disabled, and the doc skills (docs, docx, pptx, xlsx, google-workspace, web-artifacts-builder, skill-creator) are off in this repo. pdf and the browser/computer-use skills are name-only and load on demand. If a task needs a page, a shareable doc or an Office file, stop and tell Chris in one line that this repo can't, and suggest running it from a session in ~/VSCode/hq. Do not work around it.
