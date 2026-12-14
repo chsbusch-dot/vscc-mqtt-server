@@ -25,7 +25,7 @@ services:
   # (WOR-1092): there only the stack-internal 1883 listener may publish and
   # /mqtt is subscribe-only. Keep this stack on a trusted network (WOR-1096).
   emqx:
-    image: emqx/emqx:6.3.2
+    image: emqx/emqx:6.3.3
     ports:
       - "1883:1883"    # MQTT (TCP)
       - "8083:8083"    # MQTT over WebSocket (path /mqtt) — used by the dashboard

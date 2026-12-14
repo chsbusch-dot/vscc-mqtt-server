@@ -19,7 +19,7 @@ name: vscc-demo
 
 services:
   emqx:
-    image: emqx/emqx:6.3.2
+    image: emqx/emqx:6.3.3
     ports:
       - "1883:1883"
       - "8083:8083"
