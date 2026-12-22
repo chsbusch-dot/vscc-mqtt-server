@@ -114,10 +114,11 @@ Remaining, in order:
 
 ### Phase 5 — Monetization (open-core)
 - **Community (free, OSS):** single monitor, capture → MQTT → TimescaleDB →
-  dashboard, demo mode.
-- **Enterprise (paid):** multi-monitor/multi-bed fleet, auth/RBAC + audit logs,
-  data-integrity reports, de-identification/PHI tooling, research exports,
-  REDCap integration, long-term archival, support SLAs, managed installs.
+  dashboard, demo mode, broker authentication and TLS in the default install.
+- **Enterprise (paid):** multi-monitor/multi-bed fleet, user roles (RBAC),
+  single sign-on and audit logs, data-integrity reports, de-identification/PHI
+  tooling, research exports, REDCap integration, long-term archival, support
+  SLAs, managed installs.
 - Services-first revenue (setup, support, custom integrations) before license
   keys. Precedent that this niche pays: ixTrend (ixellence) sells commercial
   IntelliVue export software. Likely-paying segments: grant-funded labs, CROs,

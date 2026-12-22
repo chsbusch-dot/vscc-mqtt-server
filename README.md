@@ -5,6 +5,8 @@ this repo is the capture/broker/database backend; **VSCC Studio**
 ([vscc-dashboard-client](https://github.com/chsbusch-dot/vscc-dashboard-client)) is the
 web frontend.
 
+VSCC is maintained by [Inoculis LLC](https://inoculis.com).
+
 This is the **backend**: complete infrastructure for capturing, storing, and streaming
 data from a Philips MP50 patient monitor — Docker + `systemd`, built around
 [VSCapture](https://sourceforge.net/projects/vscapture/files/), the open-source
